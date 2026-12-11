@@ -172,12 +172,17 @@ public:
     }
 };
 
-using Tile = PoissonTile<float, 15>;
-using VelTile = PoissonTile<float, 3>;
+#ifdef CIRRUS_USE_DOUBLE
+using Real = double;
+#else
+using Real = float;
+#endif
+using Tile = PoissonTile<Real, 15>;
+using VelTile = PoissonTile<Real, 3>;
 using T = Tile::T;
 using Coord = typename Tile::Coord;
 using Vec = Tile::VecType;
-constexpr T NODATA = FLT_MAX;
+constexpr T NODATA = static_cast<T>(FLT_MAX);
 //constexpr T NODATA = std::numeric_limits<T>::quiet_NaN();
 
 VelTile ExtractVelocityTile(const Tile& src, int u_channel);

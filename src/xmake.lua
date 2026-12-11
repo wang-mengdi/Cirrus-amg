@@ -16,7 +16,11 @@ target("src")
     set_kind("static")
     set_values("cuda.rdc", false)
     add_headerfiles("*.h","../ext/*.h")
-    add_files("*.cpp","*.cu")
+    if has_config("use_double") then
+        add_files("*.cpp", "*.cu|FMParticles.cu|FlowMap.cu|MarkerParticles.cu")
+    else
+        add_files("*.cpp","*.cu")
+    end
     add_includedirs(".", "../ext", {public=true})
     
     add_cugencodes("native")

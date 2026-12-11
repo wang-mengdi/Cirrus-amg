@@ -141,12 +141,36 @@ public:
     }
 };
 
+class PlateSolidGridCase {
+public:
+    __hostdev__ static inline T phi(const Vec& pos) {
+        T dx = abs(pos[0] - T(0.5)) - T(0.25);
+        T dy = abs(pos[1] - T(0.5)) - T(0.008);
+        T dz = abs(pos[2] - T(0.5)) - T(0.25);
+        T qx = max(dx, T(0));
+        T qy = max(dy, T(0));
+        T qz = max(dz, T(0));
+        return sqrt(qx * qx + qy * qy + qz * qz) + min(max(dx, max(dy, dz)), T(0));
+    }
+    __hostdev__ static inline int target(const HATileAccessor<Tile>& acc, HATileInfo<Tile>& info, int min_level, int max_level) {
+        auto bbox = acc.tileBBox(info);
+        int inside_cnt0 = CornerInteriorCount(phi, bbox, 0.0);
+        int inside_cnt1 = CornerInteriorCount(phi, bbox, 0.01);
+        return (inside_cnt0 == 8 || inside_cnt1 == 0) ? min_level : max_level;
+    }
+    __hostdev__ static inline uint8_t type(const HATileAccessor<Tile>& acc, HATileInfo<Tile>& info, const nanovdb::Coord& l_ijk) {
+        auto bbox = acc.cellBBox(info, l_ijk);
+        int inside_cnt = CornerInteriorCount(phi, bbox);
+        return (inside_cnt == 8) ? CellType::NEUMANN : CellType::INTERIOR;
+    }
+};
+
 template <class GridCase>
-std::shared_ptr<HADeviceGrid<Tile>> CreateTestGrid(const int min_level, const int max_level)
+std::shared_ptr<HADeviceGrid<Tile>> CreateTestGridHash(const int min_level, const int max_level, const thrust::host_vector<uint32_t>& hashes)
 {
     uint32_t scale = 8;
     float h = 1.0 / scale;
-    auto grid_ptr = std::make_shared<HADeviceGrid<Tile>>(h, thrust::host_vector{ 16, 16, 16, 16, 16, 16, 20, 20, 16, 16 });
+    auto grid_ptr = std::make_shared<HADeviceGrid<Tile>>(h, hashes);
     auto& grid = *grid_ptr;
     grid.setTileHost(0, nanovdb::Coord(0, 0, 0), Tile(), LEAF);
     grid.rebuild();
@@ -168,4 +192,11 @@ std::shared_ptr<HADeviceGrid<Tile>> CreateTestGrid(const int min_level, const in
     return grid_ptr;
 }
 
+template <class GridCase>
+std::shared_ptr<HADeviceGrid<Tile>> CreateTestGrid(const int min_level, const int max_level)
+{
+    return CreateTestGridHash<GridCase>(min_level, max_level, thrust::host_vector<uint32_t>{ 16, 16, 16, 16, 16, 16, 20, 20, 16, 16 });
+}
+
 std::shared_ptr<HADeviceGrid<Tile>> CreateTestGrid(const std::string grid_name, const int min_level, const int max_level);
+std::shared_ptr<HADeviceGrid<Tile>> CreateTestGridHash(const std::string grid_name, const int min_level, const int max_level, const thrust::host_vector<uint32_t>& hashes);

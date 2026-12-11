@@ -24,6 +24,26 @@ add_requires("fmt =12.1.0")
 add_requireconfs("*.fmt", { override = true, version = "12.1.0" })
 
 
+option("use_double")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Compile Tile scalar type T as double instead of float")
+option_end()
+
+option("ptxas_verbose")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Pass --ptxas-options=-v to nvcc for register/smem reporting")
+option_end()
+
+if has_config("use_double") then
+    add_defines("CIRRUS_USE_DOUBLE")
+end
+
+if has_config("ptxas_verbose") then
+    add_cuflags("--ptxas-options=-v", {force = true})
+end
+
 includes("./src/xmake.lua")
 
 set_rundir("$(projectdir)")
@@ -75,6 +95,21 @@ target("tests")
     set_values("cuda.rdc", false)
     add_headerfiles("tests/*.h")
     add_files("tests/*.cpp", "tests/*.cu")
+    add_includedirs("tests", {public = true})
+    add_cugencodes("native")
+    add_cuflags("-std=c++17", "--expt-relaxed-constexpr", "--expt-extended-lambda", "--allow-unsupported-compiler", {force = true})
+    if is_plat("windows") then
+        add_cxxflags("/utf-8")
+    end
+    add_deps("src")
+    add_packages("magic_enum")
+    add_packages("tbb", "polyscope")
+
+target("jcp_revision_tests")
+    set_kind("binary")
+    set_values("cuda.rdc", false)
+    add_headerfiles("tests/TestGrids.h", "tests/TestGridsStr.h")
+    add_files("tests/jcp_revision/JcpRevisionTests.cu", "tests/TestGrids.cu", "tests/TestGridsStr.cpp")
     add_includedirs("tests", {public = true})
     add_cugencodes("native")
     add_cuflags("-std=c++17", "--expt-relaxed-constexpr", "--expt-extended-lambda", "--allow-unsupported-compiler", {force = true})

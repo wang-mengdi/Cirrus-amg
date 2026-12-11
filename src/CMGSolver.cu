@@ -525,7 +525,7 @@ std::tuple<int, double> CMGSolver::solve(HADeviceGrid<Tile>& grid, bool verbose,
             int vi = acc.localCoordToOffset(l_ijk);
             if (tile.type(vi) & INTERIOR) {
                 //double alpha = *alpha_ptr;
-                auto alpha = float(*alpha_ptr);
+                auto alpha = static_cast<T>(*alpha_ptr);
                 tile(Tile::x_channel, vi) += alpha * tile(Tile::p_channel, vi);
                 //tile(Tile::r_channel, vi) -= alpha * tile(Tile::Ap_channel, vi);
             }
@@ -536,7 +536,7 @@ std::tuple<int, double> CMGSolver::solve(HADeviceGrid<Tile>& grid, bool verbose,
             auto& tile = info.tile();
             int vi = acc.localCoordToOffset(l_ijk);
             if (tile.type(vi) & INTERIOR) {
-                auto alpha = float(*alpha_ptr);
+                auto alpha = static_cast<T>(*alpha_ptr);
                 //tile(Tile::x_channel, vi) += alpha * tile(Tile::p_channel, vi);
                 tile(Tile::r_channel, vi) -= alpha * tile(Tile::Ap_channel, vi);
             }
@@ -580,7 +580,7 @@ std::tuple<int, double> CMGSolver::solve(HADeviceGrid<Tile>& grid, bool verbose,
 			int vi = acc.localCoordToOffset(l_ijk);
 			if (tile.type(vi) & INTERIOR) {
 				//double beta = *beta_ptr;
-                auto beta = float(*beta_ptr);
+                auto beta = static_cast<T>(*beta_ptr);
 				tile(Tile::p_channel, vi) = tile(Tile::z_channel, vi) + beta * tile(Tile::p_channel, vi);
 			}
 		},

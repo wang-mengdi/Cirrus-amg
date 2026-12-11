@@ -2,6 +2,8 @@
 #include "PoissonGrid.h"
 #include "CPUTimer.h"
 #include "GMGSolver.h"
+#include <thrust/count.h>
+#include <cub/block/block_reduce.cuh>
 //#include "PoissonSolverOptimized.h"
 
 //#include "PoissonIOFunc.h"
@@ -1254,29 +1256,190 @@ void FASProlongateAndUpdateAMG128(HADeviceGrid<Tile>& grid, int coarse_x_channel
         coarse_x_channel, coarse_x0_channel, fine_x_channel, prolong_coeff);
 }
 
-void AMGSolver::FASMuCycleStep(int current_level, int repeat_times, HADeviceGrid<Tile>& grid, const int x_channel, const int rhs_channel, const int x0_channel, const int coeff_channel, int level_iters, int coarsest_iters)
+namespace {
+struct CudaTimerHelper {
+    cudaEvent_t ev0 = nullptr;
+    cudaEvent_t ev1 = nullptr;
+    bool active = false;
+
+    explicit CudaTimerHelper(SolveProfile* profile) {
+        if (profile && profile->enable_timing) {
+            active = true;
+            cudaEventCreate(&ev0);
+            cudaEventCreate(&ev1);
+        }
+    }
+    ~CudaTimerHelper() {
+        if (active) {
+            cudaEventDestroy(ev0);
+            cudaEventDestroy(ev1);
+        }
+    }
+    void begin() {
+        if (active) cudaEventRecord(ev0, 0);
+    }
+    void end(double& accum_ms) {
+        if (active) {
+            cudaEventRecord(ev1, 0);
+            cudaEventSynchronize(ev1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev0, ev1);
+            accum_ms += static_cast<double>(ms);
+        }
+    }
+};
+
+__global__ void PackLeafChannelKernel(HATileInfo<Tile>* leaf_tiles, int num_leaf_tiles, int src_channel, T* dst_flat, uint8_t* interior_mask) {
+    int bi = blockIdx.x;
+    if (bi >= num_leaf_tiles) return;
+    int ti = threadIdx.x;
+    auto& tile = leaf_tiles[bi].tile();
+    int base = bi * Tile::SIZE;
+    for (int i = 0; i < 4; i++) {
+        int vi = i * 128 + ti;
+        bool is_int = (tile.type(vi) & INTERIOR) != 0;
+        dst_flat[base + vi] = is_int ? tile(src_channel, vi) : T(0);
+        if (interior_mask) interior_mask[base + vi] = is_int ? 1 : 0;
+    }
+}
+
+__global__ void UnpackLeafChannelKernel(HATileInfo<Tile>* leaf_tiles, int num_leaf_tiles, const T* src_flat, int dst_channel) {
+    int bi = blockIdx.x;
+    if (bi >= num_leaf_tiles) return;
+    int ti = threadIdx.x;
+    auto& tile = leaf_tiles[bi].tile();
+    int base = bi * Tile::SIZE;
+    for (int i = 0; i < 4; i++) {
+        int vi = i * 128 + ti;
+        bool is_int = (tile.type(vi) & INTERIOR) != 0;
+        tile(dst_channel, vi) = is_int ? src_flat[base + vi] : T(0);
+    }
+}
+
+__global__ void FlatDotKernel(const T* a, const T* b, int n, double* block_sums) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    double val = 0.0;
+    if (idx < n) {
+        val = static_cast<double>(a[idx]) * static_cast<double>(b[idx]);
+    }
+    typedef cub::BlockReduce<double, 256> BlockReduce;
+    __shared__ typename BlockReduce::TempStorage temp_storage;
+    double s = BlockReduce(temp_storage).Sum(val);
+    if (threadIdx.x == 0) block_sums[blockIdx.x] = s;
+}
+
+__global__ void FlatSumKernel(const T* a, int n, double* block_sums) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    double val = (idx < n) ? static_cast<double>(a[idx]) : 0.0;
+    typedef cub::BlockReduce<double, 256> BlockReduce;
+    __shared__ typename BlockReduce::TempStorage temp_storage;
+    double s = BlockReduce(temp_storage).Sum(val);
+    if (threadIdx.x == 0) block_sums[blockIdx.x] = s;
+}
+
+__global__ void FlatSubtractMeanKernel(T* a, const uint8_t* mask, int n, T mean) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n && mask[idx]) {
+        a[idx] -= mean;
+    }
+}
+
+__global__ void FlatAxpyKernel(T alpha, const T* x, T* y, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) y[idx] += alpha * x[idx];
+}
+
+__global__ void FlatScaleKernel(T alpha, T* x, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) x[idx] *= alpha;
+}
+
+__global__ void FlatAxpbyKernel(T alpha, const T* x, T beta, const T* y, T* out, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = alpha * x[idx] + beta * y[idx];
+}
+
+__global__ void FlatBiCGStabUpdatePKernel(const T* r, const T* v, T* p, T beta, T omega, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) p[idx] = r[idx] + beta * (p[idx] - omega * v[idx]);
+}
+
+__global__ void FlatBiCGStabUpdateSKernel(const T* r, const T* v, T* s, T alpha, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) s[idx] = r[idx] - alpha * v[idx];
+}
+
+__global__ void FlatBiCGStabUpdateXRKernel(T alpha, const T* phat, T omega, const T* shat, const T* s, const T* t, T* x, T* r, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        x[idx] += alpha * phat[idx] + omega * shat[idx];
+        r[idx] = s[idx] - omega * t[idx];
+    }
+}
+
+double FlatDot(const T* a, const T* b, int n, DeviceReducer<double>& reducer) {
+    if (n == 0) return 0.0;
+    int blocks = (n + 255) / 256;
+    reducer.resize(blocks);
+    FlatDotKernel<<<blocks, 256>>>(a, b, n, reducer.data());
+    return reducer.sumSync();
+}
+
+void FlatReCenter(T* a, const uint8_t* mask, int n, double interior_cnt, DeviceReducer<double>& reducer) {
+    if (n == 0 || interior_cnt <= 0.0) return;
+    int blocks = (n + 255) / 256;
+    reducer.resize(blocks);
+    FlatSumKernel<<<blocks, 256>>>(a, n, reducer.data());
+    double sum = reducer.sumSync();
+    T mean = static_cast<T>(sum / interior_cnt);
+    FlatSubtractMeanKernel<<<blocks, 256>>>(a, mask, n, mean);
+}
+
+std::vector<HATileInfo<Tile>> CollectLeafTilesHost(const HADeviceGrid<Tile>& grid) {
+    std::vector<HATileInfo<Tile>> leaves;
+    leaves.reserve(grid.hAllTiles.size());
+    for (const auto& info : grid.hAllTiles) {
+        if (info.isLeaf()) leaves.push_back(info);
+    }
+    return leaves;
+}
+} // namespace
+
+void AMGSolver::FASMuCycleStep(int current_level, int repeat_times, HADeviceGrid<Tile>& grid, const int x_channel, const int rhs_channel, const int x0_channel, const int coeff_channel, int level_iters, int coarsest_iters, SolveProfile* profile)
 {
+    CudaTimerHelper timer(profile);
     if (current_level == 0) {
+        timer.begin();
         GaussSeidelAMG(coarsest_iters / 2, 0, grid, 0, x_channel, coeff_channel, rhs_channel, omega);
         GaussSeidelAMG(coarsest_iters / 2, 1, grid, 0, x_channel, coeff_channel, rhs_channel, omega);
+        if (profile) timer.end(profile->t_coarsest_ms);
         return;
     }
 
+    timer.begin();
     GaussSeidelAMG(level_iters, 0, grid, current_level, x_channel, coeff_channel, rhs_channel, omega);
+    if (profile) timer.end(profile->t_smooth_ms);
 
     //will set initial guess of coarser level to 0
+    timer.begin();
     ResidualAndRestrictAMG(grid, x_channel, coeff_channel, rhs_channel, x_channel, rhs_channel, current_level, LEAF, R_restrict_coeff);
     FASSaveSolutionAndUpdateSource128(grid, current_level - 1, x_channel, coeff_channel, rhs_channel, x0_channel);
+    if (profile) timer.end(profile->t_restrict_fas_ms);
 
     for (int i = 0; i < repeat_times; i++) {
-        FASMuCycleStep(current_level - 1, repeat_times, grid, x_channel, rhs_channel, x0_channel, coeff_channel, level_iters, coarsest_iters);
+        FASMuCycleStep(current_level - 1, repeat_times, grid, x_channel, rhs_channel, x0_channel, coeff_channel, level_iters, coarsest_iters, profile);
     }
 
+    timer.begin();
     FASProlongateAndUpdateAMG128(grid, x_channel, x0_channel, x_channel, current_level, prolong_coeff);
+    if (profile) timer.end(profile->t_prolong_ms);
+
+    timer.begin();
     GaussSeidelAMG(level_iters, 1, grid, current_level, x_channel, coeff_channel, rhs_channel, omega);
+    if (profile) timer.end(profile->t_smooth_ms);
 }
 
-void AMGSolver::FASMuCycle(int repeat_times, HADeviceGrid<Tile>& grid, const int x_channel, const int rhs_channel, const int x0_channel, const int coeff_channel, int level_iters, int coarsest_iters)
+void AMGSolver::FASMuCycle(int repeat_times, HADeviceGrid<Tile>& grid, const int x_channel, const int rhs_channel, const int x0_channel, const int coeff_channel, int level_iters, int coarsest_iters, SolveProfile* profile)
 {
     //set initial guess to 0
     grid.launchVoxelFuncOnAllTiles(
@@ -1288,7 +1451,7 @@ void AMGSolver::FASMuCycle(int repeat_times, HADeviceGrid<Tile>& grid, const int
     },
         LEAF | NONLEAF | GHOST, 4
     );
-    FASMuCycleStep(grid.mMaxLevel, repeat_times, grid, x_channel, rhs_channel, x0_channel, coeff_channel, level_iters, coarsest_iters);
+    FASMuCycleStep(grid.mMaxLevel, repeat_times, grid, x_channel, rhs_channel, x0_channel, coeff_channel, level_iters, coarsest_iters, profile);
 }
 
 //LEAF -> NONLEAF
@@ -1396,80 +1559,100 @@ void AMGSolver::prepareTypesAndCoeffs(HADeviceGrid<Tile>& grid)
 	CoarsenTypesAndAMGCoeffs(grid, coeff_channel, R_matrix_coeff);
 }
 
-std::tuple<int, double> AMGSolver::solve(HADeviceGrid<Tile>& grid, bool verbose, int max_iters, double relative_tolerance, int level_iters, int coarsest_iters, int sync_stride, bool is_pure_neumann)
+void AMGSolver::applyPreconditioner(HADeviceGrid<Tile>& grid, int level_iters, int coarsest_iters, SolveProfile* profile)
 {
-    //int mu_cycle_repeat_times = 2;
+    if (precond_type == 1) {
+        CudaTimerHelper timer(profile);
+        timer.begin();
+        VCycle(grid, Tile::z_channel, Tile::r_channel, Tile::Ap_channel, coeff_channel, level_iters, coarsest_iters);
+        if (profile) timer.end(profile->t_smooth_ms);
+    }
+    else if (precond_type == 2) {
+        CudaTimerHelper timer(profile);
+        timer.begin();
+        muCycle(mu_cycle_repeat_times, grid, Tile::z_channel, Tile::r_channel, Tile::Ap_channel, coeff_channel, level_iters, coarsest_iters);
+        if (profile) timer.end(profile->t_smooth_ms);
+    }
+    else {
+        FASMuCycle(mu_cycle_repeat_times, grid, Tile::z_channel, Tile::r_channel, Tile::Ap_channel, coeff_channel, level_iters, coarsest_iters, profile);
+    }
+}
 
-    double rhs_norm2, threshold_norm2, last_residual_norm2;
+std::tuple<int, double> AMGSolver::solve(HADeviceGrid<Tile>& grid, bool verbose, int max_iters, double relative_tolerance, int level_iters, int coarsest_iters, int sync_stride, bool is_pure_neumann, SolveProfile* profile)
+{
+    CudaTimerHelper timer(profile);
+    double total_t0 = 0.0;
+    if (profile) {
+        profile->residual_history.clear();
+    }
+    cudaEvent_t ev_tot0 = nullptr, ev_tot1 = nullptr;
+    if (profile && profile->enable_timing) {
+        cudaEventCreate(&ev_tot0);
+        cudaEventCreate(&ev_tot1);
+        cudaEventRecord(ev_tot0, 0);
+    }
+
+    double rhs_norm2 = 0.0, threshold_norm2 = 0.0, last_residual_norm2 = 0.0;
 
     //Use 0 as initial guess
     //x0=0
+    timer.begin();
     Fill(grid, Tile::x_channel, (T)0, -1, LEAF, LAUNCH_SUBTREE, INTERIOR | NEUMANN | DIRICHLET);//fill all leafs with 0
-    //initial residual is b
+    if (profile) timer.end(profile->t_krylov_vec_ms);
 
     if (sync_stride > 0) {
-        //rhs_norm2=r*r
+        timer.begin();
         last_residual_norm2 = rhs_norm2 = Dot(grid, Tile::r_channel, Tile::r_channel, LEAF);
-        //if (verbose) Info("ConjugateGradient with initial norm of rhs: {}", sqrt(rhs_norm2));
+        if (profile) timer.end(profile->t_krylov_vec_ms);
         if (verbose) Info("ConjugateGradient iter 0 norm {}(1.0)", sqrt(rhs_norm2));
 
         //if b is zero, just solve to zero
         if (rhs_norm2 == (double)0) {
-            //d_x is zero
-            //iters=0, relative_error=0
-            //x0=0
+            if (profile && profile->enable_timing) {
+                cudaEventRecord(ev_tot1, 0);
+                cudaEventSynchronize(ev_tot1);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, ev_tot0, ev_tot1);
+                profile->t_total_ms += static_cast<double>(ms);
+                cudaEventDestroy(ev_tot0);
+                cudaEventDestroy(ev_tot1);
+            }
             return std::make_tuple(0, (double)0);
         }
-        //(epsilon*|b|)^2
         threshold_norm2 = relative_tolerance * relative_tolerance * rhs_norm2;
         threshold_norm2 = std::max(threshold_norm2, std::numeric_limits<double>::min());
     }
     if (is_pure_neumann) {
+        timer.begin();
         ReCenterLeafCells(grid, Tile::r_channel, cnt_reducer, mean_d, count_d);
-        //ReCenterLeafVoxels(grid, Tile::r_channel, mean_d, count_d);
+        if (profile) timer.end(profile->t_krylov_vec_ms);
     }
-    ////z0=Minv*r0
-    //r_channel->z_channel
-	//muCycle(mu_cycle_repeat_times, grid, Tile::z_channel, Tile::r_channel, Tile::Ap_channel, coeff_channel, level_iters, coarsest_iters);
-	//FASFCycle(grid, Tile::z_channel, Tile::r_channel, Tile::Ap_channel, coeff_channel, level_iters, coarsest_iters);
-    FASMuCycle(mu_cycle_repeat_times, grid, Tile::z_channel, Tile::r_channel, Tile::Ap_channel, coeff_channel, level_iters, coarsest_iters);
+    applyPreconditioner(grid, level_iters, coarsest_iters, profile);
 
-
-    //p0=z0
+    timer.begin();
     Copy(grid, Tile::z_channel, Tile::p_channel, -1, LEAF, LAUNCH_SUBTREE, INTERIOR | DIRICHLET | NEUMANN);
-
-
     DotAsync(gamma_d, grid, Tile::z_channel, Tile::r_channel, LEAF);
-
+    if (profile) timer.end(profile->t_krylov_vec_ms);
 
     int i = 0;
     for (i = 0; i < max_iters; i++) {
-        //Ap_k=A*p_k
-        //here A=-lap
+        timer.begin();
         AMGFullNegativeLaplacianOnLeafs(grid, Tile::p_channel, coeff_channel, Tile::Ap_channel);
-        //AMGFullNegativeLaplacianOnLeafs(grid, Tile::p_channel, coeff_channel, Tile::Ap_channel);
+        if (profile) timer.end(profile->t_matvec_ms);
 
-        //SanityCheckChannelCellValues(grid, Tile::Ap_channel, LEAF);
-
-        //alpha_k=gamma_k/(p_k^T*A*p_k)
-        DotAsync(fp_d, grid, Tile::p_channel, Tile::Ap_channel, LEAF);//fp_k=p_k^T*A*p_k
-        //alpha = gamma / fp
+        timer.begin();
+        DotAsync(fp_d, grid, Tile::p_channel, Tile::Ap_channel, LEAF);
         TernaryOnArray(alpha_d, gamma_d, fp_d, []__device__(double& alpha, double gamma, double fp) { alpha = gamma / fp; });
 
-        //x_{k+1} = x_k + alpha_k * p_k
-        //r_{k+1} = r_k - alpha_k * Ap_k
         auto alpha_ptr = alpha_d;
         grid.launchVoxelFuncOnAllTiles(
             [alpha_ptr]__device__(HATileAccessor<Tile>& acc, HATileInfo<Tile>& info, const Coord& l_ijk) {
             auto& tile = info.tile();
             int vi = acc.localCoordToOffset(l_ijk);
             if (tile.type(vi) & INTERIOR) {
-                //double alpha = *alpha_ptr;
-                auto alpha = float(*alpha_ptr);
+                auto alpha = static_cast<T>(*alpha_ptr);
                 tile(Tile::x_channel, vi) += alpha * tile(Tile::p_channel, vi);
-                //tile(Tile::r_channel, vi) -= alpha * tile(Tile::Ap_channel, vi);
             }
-
         }, LEAF, 4);
 
         grid.launchVoxelFuncOnAllTiles(
@@ -1477,63 +1660,72 @@ std::tuple<int, double> AMGSolver::solve(HADeviceGrid<Tile>& grid, bool verbose,
             auto& tile = info.tile();
             int vi = acc.localCoordToOffset(l_ijk);
             if (tile.type(vi) & INTERIOR) {
-                auto alpha = float(*alpha_ptr);
-                //tile(Tile::x_channel, vi) += alpha * tile(Tile::p_channel, vi);
+                auto alpha = static_cast<T>(*alpha_ptr);
                 tile(Tile::r_channel, vi) -= alpha * tile(Tile::Ap_channel, vi);
             }
-
         }, LEAF, 4);
+        if (profile) timer.end(profile->t_krylov_vec_ms);
 
         if (sync_stride > 0 && (i + 1) % sync_stride == 0) {
+            timer.begin();
             double residual_norm2 = Dot(grid, Tile::r_channel, Tile::r_channel, LEAF);
+            if (profile) timer.end(profile->t_krylov_vec_ms);
             ASSERT(isfinite(residual_norm2));
+            double rel_res = sqrt(residual_norm2 / rhs_norm2);
+            if (profile) profile->residual_history.push_back(rel_res);
             if (verbose) {
-                Info("ConjugateGradient iter {} norm {:e}({:e}), convergence factor={:e}", i+1, sqrt(residual_norm2), sqrt(residual_norm2 / rhs_norm2), 1.0 / sqrt(residual_norm2 / last_residual_norm2));
+                Info("ConjugateGradient iter {} norm {:e}({:e}), convergence factor={:e}", i+1, sqrt(residual_norm2), rel_res, 1.0 / sqrt(residual_norm2 / last_residual_norm2));
                 last_residual_norm2 = residual_norm2;
             }
             if (residual_norm2 < threshold_norm2) {
-                return std::make_tuple(i + 1, sqrt(residual_norm2 / rhs_norm2));
+                if (profile && profile->enable_timing) {
+                    cudaEventRecord(ev_tot1, 0);
+                    cudaEventSynchronize(ev_tot1);
+                    float ms = 0.0f;
+                    cudaEventElapsedTime(&ms, ev_tot0, ev_tot1);
+                    profile->t_total_ms += static_cast<double>(ms);
+                    cudaEventDestroy(ev_tot0);
+                    cudaEventDestroy(ev_tot1);
+                }
+                return std::make_tuple(i + 1, rel_res);
             }
-
-
         }
         if (is_pure_neumann) {
+            timer.begin();
             ReCenterLeafCells(grid, Tile::r_channel, cnt_reducer, mean_d, count_d);
-            //ReCenterLeafVoxels(grid, Tile::r_channel, mean_d, count_d);
+            if (profile) timer.end(profile->t_krylov_vec_ms);
         }
 
-        //z_{k+1} = Minv * r_{k+1}
-        //r->z
-        //muCycle(mu_cycle_repeat_times, grid, Tile::z_channel, Tile::r_channel, Tile::Ap_channel, coeff_channel, level_iters, coarsest_iters);
-        //FASFCycle(grid, Tile::z_channel, Tile::r_channel, Tile::Ap_channel, coeff_channel, level_iters, coarsest_iters);
-        FASMuCycle(mu_cycle_repeat_times, grid, Tile::z_channel, Tile::r_channel, Tile::Ap_channel, coeff_channel, level_iters, coarsest_iters);
+        applyPreconditioner(grid, level_iters, coarsest_iters, profile);
 
-
-        //gamma_old = gamma;
+        timer.begin();
         TernaryOnArray(gamma_d, gamma_d, gamma_old_d, []__device__(double& gamma, double& _, double& gamma_old) { gamma_old = gamma; });
-
-        //gamma_{k+1} = dot(r_{k+1}, z_{k+1})
         DotAsync(gamma_d, grid, Tile::r_channel, Tile::z_channel, LEAF);
-
-        //beta_{k+1} = gamma_{k+1} / gamma_k
-        //beta = gamma / gamma_old;
         TernaryOnArray(beta_d, gamma_d, gamma_old_d, []__device__(double& beta, double gamma, double gamma_old) { beta = gamma / gamma_old; });
 
         auto beta_ptr = beta_d;
-        //p_{k+1} = z_{k+1} + beta_{k+1} * p_{k}
-        //BinaryTransform(grid, Tile::z_channel, Tile::p_channel, Tile::p_channel, [=]__device__(Tile::T z, Tile::T p) { return z + beta * p; }, -1, LEAF, LAUNCH_SUBTREE);
         grid.launchVoxelFuncOnAllTiles(
             [beta_ptr]__device__(HATileAccessor<Tile>& acc, HATileInfo<Tile>& info, const Coord& l_ijk) {
             auto& tile = info.tile();
             int vi = acc.localCoordToOffset(l_ijk);
             if (tile.type(vi) & INTERIOR) {
-                //double beta = *beta_ptr;
-                auto beta = float(*beta_ptr);
+                auto beta = static_cast<T>(*beta_ptr);
                 tile(Tile::p_channel, vi) = tile(Tile::z_channel, vi) + beta * tile(Tile::p_channel, vi);
             }
         },
             LEAF, 1
         );
+        if (profile) timer.end(profile->t_krylov_vec_ms);
+    }
+
+    if (profile && profile->enable_timing) {
+        cudaEventRecord(ev_tot1, 0);
+        cudaEventSynchronize(ev_tot1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, ev_tot0, ev_tot1);
+        profile->t_total_ms += static_cast<double>(ms);
+        cudaEventDestroy(ev_tot0);
+        cudaEventDestroy(ev_tot1);
     }
 
     if (sync_stride > 0) {
@@ -1546,4 +1738,433 @@ std::tuple<int, double> AMGSolver::solve(HADeviceGrid<Tile>& grid, bool verbose,
     else {
         return std::make_tuple(i, -1);
     }
+}
+
+std::tuple<int, double> AMGSolver::solveFGMRES(HADeviceGrid<Tile>& grid, bool verbose, int max_iters, int restart_m, double relative_tolerance, int level_iters, int coarsest_iters, bool is_pure_neumann, SolveProfile* profile)
+{
+    CudaTimerHelper timer(profile);
+    if (profile) profile->residual_history.clear();
+    cudaEvent_t ev_tot0 = nullptr, ev_tot1 = nullptr;
+    if (profile && profile->enable_timing) {
+        cudaEventCreate(&ev_tot0);
+        cudaEventCreate(&ev_tot1);
+        cudaEventRecord(ev_tot0, 0);
+    }
+
+    auto h_leaves = CollectLeafTilesHost(grid);
+    int num_leaf_tiles = static_cast<int>(h_leaves.size());
+    int n_slots = num_leaf_tiles * static_cast<int>(Tile::SIZE);
+
+    if (num_leaf_tiles == 0) {
+        Fill(grid, Tile::x_channel, (T)0, -1, LEAF, LAUNCH_SUBTREE, INTERIOR | NEUMANN | DIRICHLET);
+        if (profile && profile->enable_timing) {
+            cudaEventDestroy(ev_tot0);
+            cudaEventDestroy(ev_tot1);
+        }
+        return std::make_tuple(0, 0.0);
+    }
+
+    thrust::device_vector<HATileInfo<Tile>> d_leaves = h_leaves;
+    HATileInfo<Tile>* d_leaves_ptr = thrust::raw_pointer_cast(d_leaves.data());
+
+    thrust::device_vector<uint8_t> d_mask(n_slots, 0);
+    thrust::device_vector<T> d_b(n_slots, T(0));
+    thrust::device_vector<T> d_x(n_slots, T(0));
+    thrust::device_vector<T> d_r(n_slots, T(0));
+    thrust::device_vector<T> d_w(n_slots, T(0));
+
+    uint8_t* mask_ptr = thrust::raw_pointer_cast(d_mask.data());
+    T* b_ptr = thrust::raw_pointer_cast(d_b.data());
+    T* x_ptr = thrust::raw_pointer_cast(d_x.data());
+    T* r_ptr = thrust::raw_pointer_cast(d_r.data());
+    T* w_ptr = thrust::raw_pointer_cast(d_w.data());
+
+    PackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, Tile::b_channel, b_ptr, mask_ptr);
+
+    // Count interior cells
+    double interior_cnt = static_cast<double>(thrust::count(d_mask.begin(), d_mask.end(), static_cast<uint8_t>(1)));
+
+    DeviceReducer<double> dot_reducer;
+    double rhs_norm = sqrt(FlatDot(b_ptr, b_ptr, n_slots, dot_reducer));
+    if (verbose) Info("FGMRES iter 0 norm {:e}(1.0)", rhs_norm);
+
+    if (rhs_norm == 0.0) {
+        Fill(grid, Tile::x_channel, (T)0, -1, LEAF, LAUNCH_SUBTREE, INTERIOR | NEUMANN | DIRICHLET);
+        if (profile && profile->enable_timing) {
+            cudaEventRecord(ev_tot1, 0);
+            cudaEventSynchronize(ev_tot1);
+            float ms = 0.0f;
+            cudaEventElapsedTime(&ms, ev_tot0, ev_tot1);
+            profile->t_total_ms += static_cast<double>(ms);
+            cudaEventDestroy(ev_tot0);
+            cudaEventDestroy(ev_tot1);
+        }
+        return std::make_tuple(0, 0.0);
+    }
+
+    // r_0 = b (since x_0 = 0)
+    cudaMemcpy(r_ptr, b_ptr, static_cast<size_t>(n_slots) * sizeof(T), cudaMemcpyDeviceToDevice);
+    if (is_pure_neumann) {
+        FlatReCenter(r_ptr, mask_ptr, n_slots, interior_cnt, dot_reducer);
+    }
+
+    double beta0 = sqrt(FlatDot(r_ptr, r_ptr, n_slots, dot_reducer));
+    if (beta0 == 0.0) {
+        Fill(grid, Tile::x_channel, (T)0, -1, LEAF, LAUNCH_SUBTREE, INTERIOR | NEUMANN | DIRICHLET);
+        if (profile && profile->enable_timing) {
+            cudaEventDestroy(ev_tot0);
+            cudaEventDestroy(ev_tot1);
+        }
+        return std::make_tuple(0, 0.0);
+    }
+
+    int m = std::max(1, restart_m);
+    std::vector<thrust::device_vector<T>> V(m + 1, thrust::device_vector<T>(n_slots, T(0)));
+    std::vector<thrust::device_vector<T>> Z(m, thrust::device_vector<T>(n_slots, T(0)));
+
+    int total_iters = 0;
+    double rel_res = beta0 / rhs_norm;
+    int blocks = (n_slots + 255) / 256;
+
+    while (total_iters < max_iters && rel_res > relative_tolerance) {
+        int cur_m = std::min(m, max_iters - total_iters);
+        std::vector<std::vector<double>> H(cur_m + 1, std::vector<double>(cur_m, 0.0));
+        std::vector<double> cs(cur_m, 0.0), sn(cur_m, 0.0);
+        std::vector<double> g(cur_m + 1, 0.0);
+        g[0] = beta0;
+
+        // V[0] = r / beta0
+        timer.begin();
+        cudaMemcpy(thrust::raw_pointer_cast(V[0].data()), r_ptr, static_cast<size_t>(n_slots) * sizeof(T), cudaMemcpyDeviceToDevice);
+        FlatScaleKernel<<<blocks, 256>>>(static_cast<T>(1.0 / beta0), thrust::raw_pointer_cast(V[0].data()), n_slots);
+        if (profile) timer.end(profile->t_krylov_vec_ms);
+
+        int j_done = 0;
+        for (int j = 0; j < cur_m; j++) {
+            // Preconditioner: Z[j] = M^{-1} V[j]
+            timer.begin();
+            UnpackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, thrust::raw_pointer_cast(V[j].data()), Tile::r_channel);
+            if (profile) timer.end(profile->t_krylov_vec_ms);
+
+            applyPreconditioner(grid, level_iters, coarsest_iters, profile);
+
+            timer.begin();
+            PackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, Tile::z_channel, thrust::raw_pointer_cast(Z[j].data()), nullptr);
+            UnpackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, thrust::raw_pointer_cast(Z[j].data()), Tile::p_channel);
+            if (profile) timer.end(profile->t_krylov_vec_ms);
+
+            // w = A * Z[j]
+            timer.begin();
+            AMGFullNegativeLaplacianOnLeafs(grid, Tile::p_channel, coeff_channel, Tile::Ap_channel);
+            if (profile) timer.end(profile->t_matvec_ms);
+
+            timer.begin();
+            PackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, Tile::Ap_channel, w_ptr, nullptr);
+            if (is_pure_neumann) {
+                FlatReCenter(w_ptr, mask_ptr, n_slots, interior_cnt, dot_reducer);
+            }
+
+            // Modified Gram-Schmidt with reorthogonalization
+            for (int pass = 0; pass < 2; pass++) {
+                for (int i = 0; i <= j; i++) {
+                    double hij = FlatDot(w_ptr, thrust::raw_pointer_cast(V[i].data()), n_slots, dot_reducer);
+                    H[i][j] += hij;
+                    FlatAxpyKernel<<<blocks, 256>>>(static_cast<T>(-hij), thrust::raw_pointer_cast(V[i].data()), w_ptr, n_slots);
+                }
+            }
+            double w_norm = sqrt(FlatDot(w_ptr, w_ptr, n_slots, dot_reducer));
+            H[j + 1][j] = w_norm;
+            if (w_norm > 0.0) {
+                cudaMemcpy(thrust::raw_pointer_cast(V[j + 1].data()), w_ptr, static_cast<size_t>(n_slots) * sizeof(T), cudaMemcpyDeviceToDevice);
+                FlatScaleKernel<<<blocks, 256>>>(static_cast<T>(1.0 / w_norm), thrust::raw_pointer_cast(V[j + 1].data()), n_slots);
+            }
+
+            // Apply previous Givens rotations
+            for (int i = 0; i < j; i++) {
+                double tmp = cs[i] * H[i][j] + sn[i] * H[i + 1][j];
+                H[i + 1][j] = -sn[i] * H[i][j] + cs[i] * H[i + 1][j];
+                H[i][j] = tmp;
+            }
+            double denom = std::hypot(H[j][j], H[j + 1][j]);
+            if (denom > 0.0) {
+                cs[j] = H[j][j] / denom;
+                sn[j] = H[j + 1][j] / denom;
+                H[j][j] = denom;
+                H[j + 1][j] = 0.0;
+                double g_tmp = cs[j] * g[j] + sn[j] * g[j + 1];
+                g[j + 1] = -sn[j] * g[j] + cs[j] * g[j + 1];
+                g[j] = g_tmp;
+            }
+            if (profile) timer.end(profile->t_krylov_vec_ms);
+
+            total_iters++;
+            j_done = j + 1;
+            rel_res = std::abs(g[j + 1]) / rhs_norm;
+            if (profile) profile->residual_history.push_back(rel_res);
+            if (verbose) {
+                Info("FGMRES iter {} norm {:e}({:e})", total_iters, std::abs(g[j + 1]), rel_res);
+            }
+
+            if (rel_res <= relative_tolerance || w_norm == 0.0) {
+                break;
+            }
+        }
+
+        // Solve upper-triangular H[0..j_done-1][0..j_done-1] * y = g[0..j_done-1]
+        timer.begin();
+        std::vector<double> y(j_done, 0.0);
+        for (int i = j_done - 1; i >= 0; i--) {
+            double s = g[i];
+            for (int k = i + 1; k < j_done; k++) {
+                s -= H[i][k] * y[k];
+            }
+            y[i] = (std::abs(H[i][i]) > 1e-30) ? (s / H[i][i]) : 0.0;
+        }
+        for (int i = 0; i < j_done; i++) {
+            FlatAxpyKernel<<<blocks, 256>>>(static_cast<T>(y[i]), thrust::raw_pointer_cast(Z[i].data()), x_ptr, n_slots);
+        }
+
+        // Compute true residual r = b - A x
+        UnpackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, x_ptr, Tile::p_channel);
+        if (profile) timer.end(profile->t_krylov_vec_ms);
+
+        timer.begin();
+        AMGFullNegativeLaplacianOnLeafs(grid, Tile::p_channel, coeff_channel, Tile::Ap_channel);
+        if (profile) timer.end(profile->t_matvec_ms);
+
+        timer.begin();
+        PackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, Tile::Ap_channel, w_ptr, nullptr);
+        FlatAxpbyKernel<<<blocks, 256>>>(T(1), b_ptr, T(-1), w_ptr, r_ptr, n_slots);
+        if (is_pure_neumann) {
+            FlatReCenter(r_ptr, mask_ptr, n_slots, interior_cnt, dot_reducer);
+        }
+        beta0 = sqrt(FlatDot(r_ptr, r_ptr, n_slots, dot_reducer));
+        rel_res = beta0 / rhs_norm;
+        if (profile && !profile->residual_history.empty()) {
+            profile->residual_history.back() = rel_res;
+        }
+        if (profile) timer.end(profile->t_krylov_vec_ms);
+
+        if (rel_res <= relative_tolerance) break;
+    }
+
+    // Write final solution x back to Tile::x_channel and true residual to Tile::r_channel
+    timer.begin();
+    UnpackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, x_ptr, Tile::x_channel);
+    UnpackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, r_ptr, Tile::r_channel);
+    if (profile) timer.end(profile->t_krylov_vec_ms);
+
+    if (profile && profile->enable_timing) {
+        cudaEventRecord(ev_tot1, 0);
+        cudaEventSynchronize(ev_tot1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, ev_tot0, ev_tot1);
+        profile->t_total_ms += static_cast<double>(ms);
+        cudaEventDestroy(ev_tot0);
+        cudaEventDestroy(ev_tot1);
+    }
+
+    return std::make_tuple(total_iters, rel_res);
+}
+
+std::tuple<int, double> AMGSolver::solveBiCGStab(HADeviceGrid<Tile>& grid, bool verbose, int max_iters, double relative_tolerance, int level_iters, int coarsest_iters, bool is_pure_neumann, SolveProfile* profile)
+{
+    CudaTimerHelper timer(profile);
+    if (profile) profile->residual_history.clear();
+    cudaEvent_t ev_tot0 = nullptr, ev_tot1 = nullptr;
+    if (profile && profile->enable_timing) {
+        cudaEventCreate(&ev_tot0);
+        cudaEventCreate(&ev_tot1);
+        cudaEventRecord(ev_tot0, 0);
+    }
+
+    auto h_leaves = CollectLeafTilesHost(grid);
+    int num_leaf_tiles = static_cast<int>(h_leaves.size());
+    int n_slots = num_leaf_tiles * static_cast<int>(Tile::SIZE);
+
+    if (num_leaf_tiles == 0) {
+        Fill(grid, Tile::x_channel, (T)0, -1, LEAF, LAUNCH_SUBTREE, INTERIOR | NEUMANN | DIRICHLET);
+        if (profile && profile->enable_timing) {
+            cudaEventDestroy(ev_tot0);
+            cudaEventDestroy(ev_tot1);
+        }
+        return std::make_tuple(0, 0.0);
+    }
+
+    thrust::device_vector<HATileInfo<Tile>> d_leaves = h_leaves;
+    HATileInfo<Tile>* d_leaves_ptr = thrust::raw_pointer_cast(d_leaves.data());
+
+    thrust::device_vector<uint8_t> d_mask(n_slots, 0);
+    thrust::device_vector<T> d_x(n_slots, T(0));
+    thrust::device_vector<T> d_r(n_slots, T(0));
+    thrust::device_vector<T> d_rtilde(n_slots, T(0));
+    thrust::device_vector<T> d_p(n_slots, T(0));
+    thrust::device_vector<T> d_phat(n_slots, T(0));
+    thrust::device_vector<T> d_v(n_slots, T(0));
+    thrust::device_vector<T> d_s(n_slots, T(0));
+    thrust::device_vector<T> d_shat(n_slots, T(0));
+    thrust::device_vector<T> d_t(n_slots, T(0));
+
+    uint8_t* mask_ptr = thrust::raw_pointer_cast(d_mask.data());
+    T* x_ptr = thrust::raw_pointer_cast(d_x.data());
+    T* r_ptr = thrust::raw_pointer_cast(d_r.data());
+    T* rtilde_ptr = thrust::raw_pointer_cast(d_rtilde.data());
+    T* p_ptr = thrust::raw_pointer_cast(d_p.data());
+    T* phat_ptr = thrust::raw_pointer_cast(d_phat.data());
+    T* v_ptr = thrust::raw_pointer_cast(d_v.data());
+    T* s_ptr = thrust::raw_pointer_cast(d_s.data());
+    T* shat_ptr = thrust::raw_pointer_cast(d_shat.data());
+    T* t_ptr = thrust::raw_pointer_cast(d_t.data());
+
+    PackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, Tile::b_channel, r_ptr, mask_ptr);
+    double interior_cnt = static_cast<double>(thrust::count(d_mask.begin(), d_mask.end(), static_cast<uint8_t>(1)));
+
+    DeviceReducer<double> dot_reducer;
+    double rhs_norm = sqrt(FlatDot(r_ptr, r_ptr, n_slots, dot_reducer));
+    if (verbose) Info("BiCGStab iter 0 norm {:e}(1.0)", rhs_norm);
+
+    if (rhs_norm == 0.0) {
+        Fill(grid, Tile::x_channel, (T)0, -1, LEAF, LAUNCH_SUBTREE, INTERIOR | NEUMANN | DIRICHLET);
+        if (profile && profile->enable_timing) {
+            cudaEventDestroy(ev_tot0);
+            cudaEventDestroy(ev_tot1);
+        }
+        return std::make_tuple(0, 0.0);
+    }
+
+    if (is_pure_neumann) {
+        FlatReCenter(r_ptr, mask_ptr, n_slots, interior_cnt, dot_reducer);
+    }
+    cudaMemcpy(rtilde_ptr, r_ptr, static_cast<size_t>(n_slots) * sizeof(T), cudaMemcpyDeviceToDevice);
+
+    double rho_prev = 1.0, alpha = 1.0, omega_k = 1.0;
+    double rel_res = 1.0;
+    int blocks = (n_slots + 255) / 256;
+    int iter = 0;
+
+    for (iter = 0; iter < max_iters; iter++) {
+        timer.begin();
+        double rho = FlatDot(rtilde_ptr, r_ptr, n_slots, dot_reducer);
+        if (std::abs(rho) <= 1e-30 * rhs_norm * rhs_norm) {
+            if (verbose) Warn("BiCGStab breakdown (rho={:e}) at iter {}", rho, iter);
+            if (profile) timer.end(profile->t_krylov_vec_ms);
+            break;
+        }
+        if (iter == 0) {
+            cudaMemcpy(p_ptr, r_ptr, static_cast<size_t>(n_slots) * sizeof(T), cudaMemcpyDeviceToDevice);
+        }
+        else {
+            double beta = (rho / rho_prev) * (alpha / omega_k);
+            FlatBiCGStabUpdatePKernel<<<blocks, 256>>>(r_ptr, v_ptr, p_ptr, static_cast<T>(beta), static_cast<T>(omega_k), n_slots);
+        }
+        UnpackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, p_ptr, Tile::r_channel);
+        if (profile) timer.end(profile->t_krylov_vec_ms);
+
+        // phat = M^{-1} p
+        applyPreconditioner(grid, level_iters, coarsest_iters, profile);
+
+        timer.begin();
+        PackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, Tile::z_channel, phat_ptr, nullptr);
+        UnpackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, phat_ptr, Tile::p_channel);
+        if (profile) timer.end(profile->t_krylov_vec_ms);
+
+        // v = A phat
+        timer.begin();
+        AMGFullNegativeLaplacianOnLeafs(grid, Tile::p_channel, coeff_channel, Tile::Ap_channel);
+        if (profile) timer.end(profile->t_matvec_ms);
+
+        timer.begin();
+        PackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, Tile::Ap_channel, v_ptr, nullptr);
+        if (is_pure_neumann) {
+            FlatReCenter(v_ptr, mask_ptr, n_slots, interior_cnt, dot_reducer);
+        }
+
+        double rt_v = FlatDot(rtilde_ptr, v_ptr, n_slots, dot_reducer);
+        if (std::abs(rt_v) <= 1e-30 * rhs_norm * rhs_norm) {
+            if (verbose) Warn("BiCGStab breakdown (rt_v={:e}) at iter {}", rt_v, iter);
+            if (profile) timer.end(profile->t_krylov_vec_ms);
+            break;
+        }
+        alpha = rho / rt_v;
+        FlatBiCGStabUpdateSKernel<<<blocks, 256>>>(r_ptr, v_ptr, s_ptr, static_cast<T>(alpha), n_slots);
+        double s_norm = sqrt(FlatDot(s_ptr, s_ptr, n_slots, dot_reducer));
+        double s_rel = s_norm / rhs_norm;
+        if (s_rel <= relative_tolerance) {
+            FlatAxpyKernel<<<blocks, 256>>>(static_cast<T>(alpha), phat_ptr, x_ptr, n_slots);
+            rel_res = s_rel;
+            if (profile) profile->residual_history.push_back(rel_res);
+            if (profile) timer.end(profile->t_krylov_vec_ms);
+            iter++;
+            if (verbose) Info("BiCGStab iter {} (half) norm {:e}({:e})", iter, s_norm, rel_res);
+            break;
+        }
+        UnpackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, s_ptr, Tile::r_channel);
+        if (profile) timer.end(profile->t_krylov_vec_ms);
+
+        // shat = M^{-1} s
+        applyPreconditioner(grid, level_iters, coarsest_iters, profile);
+
+        timer.begin();
+        PackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, Tile::z_channel, shat_ptr, nullptr);
+        UnpackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, shat_ptr, Tile::p_channel);
+        if (profile) timer.end(profile->t_krylov_vec_ms);
+
+        // t = A shat
+        timer.begin();
+        AMGFullNegativeLaplacianOnLeafs(grid, Tile::p_channel, coeff_channel, Tile::Ap_channel);
+        if (profile) timer.end(profile->t_matvec_ms);
+
+        timer.begin();
+        PackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, Tile::Ap_channel, t_ptr, nullptr);
+        if (is_pure_neumann) {
+            FlatReCenter(t_ptr, mask_ptr, n_slots, interior_cnt, dot_reducer);
+        }
+
+        double tt = FlatDot(t_ptr, t_ptr, n_slots, dot_reducer);
+        double ts = FlatDot(t_ptr, s_ptr, n_slots, dot_reducer);
+        if (tt <= 1e-30 * rhs_norm * rhs_norm) {
+            if (verbose) Warn("BiCGStab breakdown (tt={:e}) at iter {}", tt, iter);
+            if (profile) timer.end(profile->t_krylov_vec_ms);
+            break;
+        }
+        omega_k = ts / tt;
+        FlatBiCGStabUpdateXRKernel<<<blocks, 256>>>(static_cast<T>(alpha), phat_ptr, static_cast<T>(omega_k), shat_ptr, s_ptr, t_ptr, x_ptr, r_ptr, n_slots);
+        if (is_pure_neumann) {
+            FlatReCenter(r_ptr, mask_ptr, n_slots, interior_cnt, dot_reducer);
+        }
+        double r_norm = sqrt(FlatDot(r_ptr, r_ptr, n_slots, dot_reducer));
+        rel_res = r_norm / rhs_norm;
+        if (profile) {
+            profile->residual_history.push_back(rel_res);
+            timer.end(profile->t_krylov_vec_ms);
+        }
+        if (verbose) Info("BiCGStab iter {} norm {:e}({:e})", iter + 1, r_norm, rel_res);
+
+        rho_prev = rho;
+        if (rel_res <= relative_tolerance) {
+            iter++;
+            break;
+        }
+        if (std::abs(omega_k) <= 1e-30) {
+            iter++;
+            break;
+        }
+    }
+
+    timer.begin();
+    UnpackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, x_ptr, Tile::x_channel);
+    UnpackLeafChannelKernel<<<num_leaf_tiles, 128>>>(d_leaves_ptr, num_leaf_tiles, r_ptr, Tile::r_channel);
+    if (profile) timer.end(profile->t_krylov_vec_ms);
+
+    if (profile && profile->enable_timing) {
+        cudaEventRecord(ev_tot1, 0);
+        cudaEventSynchronize(ev_tot1);
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, ev_tot0, ev_tot1);
+        profile->t_total_ms += static_cast<double>(ms);
+        cudaEventDestroy(ev_tot0);
+        cudaEventDestroy(ev_tot1);
+    }
+
+    return std::make_tuple(iter, rel_res);
 }

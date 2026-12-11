@@ -24,8 +24,8 @@ __global__ void MarkRegionOfInterestWithChannelMinAndMax128Kernel(HATileAccessor
 	}
 
 	auto& tile = info.tile();
-	auto dataAsFloat4 = reinterpret_cast<float4*>(tile.mData[data_channel]);
-	float4 value = dataAsFloat4[ti];
+	auto dataAsVec4 = reinterpret_cast<cuda_vec4_t<T>*>(tile.mData[data_channel]);
+	auto value = dataAsVec4[ti];
 
 	T thread_min = min(min(value.x, value.y), min(value.z, value.w));
 	T thread_max = max(max(value.x, value.y), max(value.z, value.w));

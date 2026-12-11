@@ -8,7 +8,7 @@ VelTile ExtractVelocityTile(const Tile& src, int u_channel)
     VelTile dst{};
 
     for (int c = 0; c < 3; ++c) {
-        std::memcpy(dst.mData[c], src.mData[u_channel + c], sizeof(float) * Tile::CHNLSIZE);
+        std::memcpy(dst.mData[c], src.mData[u_channel + c], sizeof(T) * Tile::CHNLSIZE);
     }
 
     for (int i = 0; i < 6; i++) {//some empty thing
