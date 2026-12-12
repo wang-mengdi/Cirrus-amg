@@ -21,8 +21,15 @@ xmake build jcp_revision_tests
 Run individual benchmark suites with:
 
 ```powershell
-xmake run jcp_revision_tests --test <name> --out <output_dir> [--grid <filter>] [--section <filter>]
+xmake run jcp_revision_tests --test <name> --out <output_dir> [--grid <filter>] [--section <filter>] [--allow-large] [--depth-max-lmax <N>]
 ```
+
+Optional flags:
+
+- `--grid <filter>` — Filter grid name in `laplacian`, `sinus`, `cutcell_accuracy`, `symmetry`, and `baselines`
+- `--section <filter>` — Filter section in `diagnose_cutcell`
+- `--allow-large` — Bypass the default 10 GB VRAM skip guards for larger GPUs (does not bypass the geometric `star_solid` `l0=5` guard)
+- `--depth-max-lmax <N>` — Override maximum `lmax` in `--test depth` (default `8`)
 
 Supported `--test` targets:
 

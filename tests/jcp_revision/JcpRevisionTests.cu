@@ -28,6 +28,8 @@ namespace {
 
 std::string g_grid_filter;
 std::string g_section_filter;
+bool g_allow_large = false;
+int g_depth_max_lmax = 8;
 
 constexpr int CH_X = Tile::x_channel;        // 0
 constexpr int CH_B = Tile::b_channel;        // 1 (also r_channel)
@@ -1184,9 +1186,10 @@ int RunLaplacian(const fs::path& out_dir)
 
     std::vector<std::string> grids = {"uniform", "sphere_empty", "star_empty"};
     for (const auto& gname : grids) {
+        if (!g_grid_filter.empty() && gname != g_grid_filter) continue;
         for (int l0 = 1; l0 <= 5; ++l0) {
             if (gname == "star_empty" && l0 == 1) continue; // star at 16^3 degenerates
-            if (sizeof(T) == 8 && gname != "uniform" && l0 == 5) continue; // exceeds 10GB VRAM in FP64
+            if (!g_allow_large && sizeof(T) == 8 && gname != "uniform" && l0 == 5) continue; // exceeds 10GB VRAM in FP64
             int lmax = (gname == "uniform") ? l0 : (l0 + 2);
             auto [grid_ptr, is_pn] = CreateNeumannProblem(gname, l0, lmax, "exponential", CH_B, CH_X);
             auto& grid = *grid_ptr;
@@ -1283,11 +1286,12 @@ int RunSinus(const fs::path& out_dir)
 
     std::vector<std::string> grids = {"uniform", "sphere_empty", "star_empty"};
     for (const auto& gname : grids) {
+        if (!g_grid_filter.empty() && gname != g_grid_filter) continue;
         for (int l0 = 1; l0 <= 5; ++l0) {
             if (gname == "star_empty" && l0 == 1) continue;
             int lmax = (gname == "uniform") ? l0 : (l0 + 2);
 
-            if (sizeof(T) == 8 && gname != "uniform" && l0 == 5) {
+            if (!g_allow_large && sizeof(T) == 8 && gname != "uniform" && l0 == 5) {
                 csv << sizeof(T) << "," << gname << "," << l0 << "," << lmax << ",0,OOM_SKIP,0,0,0,0,0,0,0,0,0,0,0,[]\n";
                 csv.flush();
                 Info("SINUS {} {}-{}: skipped (exceeds 10GB VRAM in FP64)", gname, l0, lmax);
@@ -2020,7 +2024,7 @@ int RunKrylov(const fs::path& out_dir)
     };
 
     for (const auto& kc : cases) {
-        if (sizeof(T) == 8 && kc.l0 > 4) continue;
+        if (!g_allow_large && sizeof(T) == 8 && kc.l0 > 4) continue;
         std::shared_ptr<HADeviceGrid<Tile>> grid_ptr;
         bool is_pn = false;
         try {
@@ -2124,9 +2128,9 @@ int RunDepth(const fs::path& out_dir)
         bool is_pn = (prob == "sinus");
 
         bool oom_hit = false;
-        for (int lmax = 3; lmax <= 8 && !oom_hit; ++lmax) {
+        for (int lmax = 3; lmax <= g_depth_max_lmax && !oom_hit; ++lmax) {
             int l0 = 2;
-            if ((prob == "static_solid" && lmax >= 7) || (sizeof(T) == 8 && prob == "sinus" && lmax >= 8)) {
+            if (!g_allow_large && ((prob == "static_solid" && lmax >= 7) || (sizeof(T) == 8 && prob == "sinus" && lmax >= 8))) {
                 csv << sizeof(T) << "," << prob << "," << gname << "," << l0 << "," << lmax << "," << (lmax + 1) << "," << (lmax - l0 + 1)
                     << ",all," << mu << ",0,OOM_SKIP,0,0,0,0,0,0,[]\n";
                 csv.flush();
@@ -2222,9 +2226,10 @@ int RunCutcellAccuracy(const fs::path& out_dir)
 
     double tol = (sizeof(T) == 8) ? 1e-10 : 1e-8;
     for (const std::string& gname : {"sphere_solid", "star_solid", "plate_solid"}) {
+        if (!g_grid_filter.empty() && gname != g_grid_filter) continue;
         for (int l0 : {2, 3, 4, 5}) {
             if (l0 == 5 && gname == "star_solid") continue; // degenerate phi==0 corner at lvl 7 (matches tests/main.cpp)
-            if (sizeof(T) == 8 && l0 == 5) continue; // exceeds 10GB VRAM in FP64
+            if (!g_allow_large && sizeof(T) == 8 && l0 == 5) continue; // exceeds 10GB VRAM in FP64
             int lmax = l0 + 2;
             try {
                 auto grid_ptr = CreateStaticSolidProblem(gname, l0, lmax, CH_COEFF, CH_U, -1, true);
@@ -2271,8 +2276,10 @@ int RunCutcellAccuracy(const fs::path& out_dir)
     std::ofstream csv_pf(out_dir / "potential_flow_sphere.csv");
     csv_pf << "precision_bytes,l0,lmax,leaf_cells,iters,rel_res,vel_rms_global,vel_linf_global,vel_rms_band,vel_linf_band,cnt_global,cnt_band\n";
 
+    if (!g_grid_filter.empty() && g_grid_filter != "sphere_solid") return 0;
+
     for (int l0 : {2, 3, 4, 5}) {
-        if (sizeof(T) == 8 && l0 == 5) continue;
+        if (!g_allow_large && sizeof(T) == 8 && l0 == 5) continue;
         int lmax = l0 + 2;
         auto grid_ptr = CreateTestGrid("sphere_solid", l0, lmax);
         auto& grid = *grid_ptr;
@@ -2797,6 +2804,8 @@ int main(int argc, char** argv)
         else if (arg == "--out" && i + 1 < argc) out_dir_str = argv[++i];
         else if (arg == "--grid" && i + 1 < argc) g_grid_filter = argv[++i];
         else if (arg == "--section" && i + 1 < argc) g_section_filter = argv[++i];
+        else if (arg == "--allow-large") g_allow_large = true;
+        else if (arg == "--depth-max-lmax" && i + 1 < argc) g_depth_max_lmax = std::stoi(argv[++i]);
     }
 
     fs::path out_dir(out_dir_str);
