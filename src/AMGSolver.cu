@@ -89,6 +89,30 @@ __global__ void CoarsenOffDiagCoefficientsOneStepKernel(HATileAccessor<Tile> acc
 //3. calculate diagonal coefficients for all cells (LEAF, GHOST, and NONLEAF)
 //4. calculate cell types of NONLEAF cells
 void PrepareLaplacianSystemFromLeafAndGhostCellTypesAndFaceCoeffs(HADeviceGrid<Tile>& grid, const int coeff_channel, const T R_matrix_coeff) {
+    // Pre-calculate cell types of NONLEAF cells (FINE_FIRST) before coarsening off-diagonal
+    // face coefficients, so CoarsenOffDiagCoefficientsOneStepKernel never reads uninitialized
+    // mCellType on NONLEAF tiles.
+    grid.launchVoxelFunc(
+        [=] __device__(HATileAccessor<Tile>& acc, HATileInfo<Tile>& info, const Coord& l_ijk) {
+        auto& tile = info.tile();
+        auto g_ijk = acc.composeGlobalCoord(info.mTileCoord, l_ijk);
+        int interior_cnt = 0;
+        for (int ci = 0; ci < 2; ci++) {
+            for (int cj = 0; cj < 2; cj++) {
+                for (int ck = 0; ck < 2; ck++) {
+                    Coord cg_ijk(g_ijk[0] * 2 + ci, g_ijk[1] * 2 + cj, g_ijk[2] * 2 + ck);
+                    HATileInfo<Tile> cinfo; Coord cl_ijk;
+                    acc.findVoxel(info.mLevel + 1, cg_ijk, cinfo, cl_ijk);
+                    if (!cinfo.empty()) {
+                        interior_cnt += (cinfo.tile().type(cl_ijk) == INTERIOR);
+                    }
+                }
+            }
+        }
+        tile.type(l_ijk) = interior_cnt > 0 ? INTERIOR : DIRICHLET;
+    },
+        -1, NONLEAF, LAUNCH_SUBTREE, FINE_FIRST);
+
     //accumulate face terms to NONLEAF cells
 	//will override face terms of LEAF cells if they have GHOST children
     for (int i = grid.mMaxLevel; i > 0; i--) {

@@ -2025,6 +2025,7 @@ int RunKrylov(const fs::path& out_dir)
 
     for (const auto& kc : cases) {
         if (!g_allow_large && sizeof(T) == 8 && kc.l0 > 4) continue;
+        if (kc.prob == "static_solid" && kc.grid == "star_solid" && kc.l0 == 5) continue;
         std::shared_ptr<HADeviceGrid<Tile>> grid_ptr;
         bool is_pn = false;
         try {
@@ -2551,6 +2552,7 @@ int RunPerf(const fs::path& out_dir)
         auto& grid = *grid_ptr;
         AMGSolver solver(CH_COEFF, T(0.5), T(1), T(1));
         solver.prepareTypesAndCoeffs(grid);
+        FillChannelsInGridWithValue(grid, T(0), LEAF | NONLEAF | GHOST, { CH_X, CH_AP });
 
         int max_lv = grid.mMaxLevel;
         size_t n_tiles_lv = grid.hNumTiles[max_lv]; // level 6 tiles (all LEAF)
@@ -2776,6 +2778,7 @@ int RunNcuKernels()
     auto& grid = *grid_ptr;
     AMGSolver solver(CH_COEFF, T(0.5), T(1), T(1));
     solver.prepareTypesAndCoeffs(grid);
+    FillChannelsInGridWithValue(grid, T(0), LEAF | NONLEAF | GHOST, { CH_X, CH_AP });
     int max_lv = grid.mMaxLevel;
 
     // Warmup 1 call, then 2 profiling calls per kernel

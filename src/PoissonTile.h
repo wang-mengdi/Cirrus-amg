@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cfloat>
+#include <cstring>
 #include "Common.h"
 #include "HAGrid.h"
 
@@ -39,6 +41,8 @@ public:
     int mSerialIdx;
 
     PoissonTile() {
+        std::memset(mData, 0, sizeof(mData));
+        std::memset(mCellType, 0, sizeof(mCellType));
         mStatus = 0;
     }
     __hostdev__ void setMask(const uint8_t mask, bool value) {
