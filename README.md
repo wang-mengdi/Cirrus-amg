@@ -80,3 +80,7 @@ You can use `Paraview` for visualization. If it's installed, render with the fol
     $ pvpython --force-offscreen-rendering .\scripts\pararender.py .\output\sphere_circling\ --slice 0:401 --name vorticity --outline --mask-non-finest --mesh .\scenes\sphere0.2r.ply
 
 Rendered images will be saved to `output/sphere_circling/render_vorticity`.
+
+## License
+
+The project's original code is licensed under the [MIT + No Capture License (MITNC-1.1)](LICENSE). This is a source-available license, not an OSI-approved open-source license. Third-party components are excluded from MITNC-1.1 and remain under their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). In particular, `ext/NanoVDB.h` is licensed under MPL-2.0.
